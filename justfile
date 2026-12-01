@@ -1,0 +1,80 @@
+# local-only build helpers
+
+# list all available just recipes
+_default:
+   @ just --list --unsorted
+
+alias install := install-latest-release
+
+# rebase onto origin/main and install release-fast roc
+[linux]
+install-latest-release: rebase install-release
+
+# clean build and install
+[linux]
+install-dev: clean && finish-install
+    zig build roc
+
+# clean build and install release-fast
+[linux]
+install-release: clean && finish-install
+    zig build build-release
+
+# add roc to local bin, update skill, install rust_glue
+[linux]
+finish-install: && install-rust-glue
+    install -m 755 ./zig-out/bin/roc ~/.local/bin/roc.new && mv -f ~/.local/bin/roc.new ~/.local/bin/roc
+    just sync-roc-coding
+
+# refresh the global roc-coding skill's reference copies
+[linux]
+sync-roc-coding:
+    mkdir -p "$HOME/.claude/skills/roc-coding"
+    cp "docs/mini-tutorial-new-compiler.md" "$HOME/.claude/skills/roc-coding/mini-tutorial-new-compiler.md"
+    cp "test/echo/all_syntax_test.roc" "$HOME/.claude/skills/roc-coding/all_syntax_test.roc"
+
+# install src/glue/src/RustGlue.roc as the `rust_glue` shorthand for the roc on PATH
+[linux]
+install-rust-glue:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp=$(mktemp -d)
+    server_pid=""
+    trap 'kill "$server_pid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+    mkdir "$tmp/serve"
+    cp src/glue/src/RustGlue.roc "$tmp/main.roc"
+    (cd "$tmp" && roc bundle --output-dir "$tmp/serve" main.roc)
+    bundle=$(basename "$tmp"/serve/*.tar.zst)
+    # no `roc uninstall` exists, and reinstalling the same shorthand from a
+    # different URL is a hard error, so drop this compiler version's entry
+    version=$(roc version | awk '{print $NF}')
+    rm -rf "${ROC_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/roc}/$version/rust_glue"
+    python3 -u -m http.server 0 --bind 127.0.0.1 --directory "$tmp/serve" >"$tmp/server.log" 2>&1 &
+    server_pid=$!
+    port=""
+    for _ in $(seq 1 50); do
+        port=$(sed -n 's/.*port \([0-9]*\).*/\1/p' "$tmp/server.log" | head -n1)
+        [ -n "$port" ] && break
+        sleep 0.1
+    done
+    [ -n "$port" ] || { echo "http.server did not start"; cat "$tmp/server.log"; exit 1; }
+    roc install rust_glue "http://127.0.0.1:$port/$bundle"
+
+# clean build and test
+[linux]
+test: clean
+    zig build run-test-zig
+    zig build run-test-cli
+
+# clean untracked/ignored files and ~/.cache/roc
+[linux]
+clean:
+    git clean -dfx -e justfile -e .claude -e plans/
+    rm -rf ~/.cache/roc
+
+# restack local-install onto main and push this branch to the fork
+rebase:
+    git fetch fork
+    git fetch origin main
+    git rebase origin/main local-install
+    git push --force-with-lease fork local-install
